@@ -1,0 +1,283 @@
+<?php 
+include 'inc/header.php'; 
+
+require_once __DIR__ . '/inc/ab_testing_manager.php';
+
+// Load dedicated stylesheet for reports
+echo '<link rel="stylesheet" href="assets/css/reports.css">';
+
+// Fetch aggregate metrics based on user role
+if ($is_admin) {
+    $stats_stmt = $pdo->query("SELECT 
+        COUNT(*) as total_campaigns,
+        IFNULL(SUM(total_recipients), 0) as total_recipients,
+        IFNULL(SUM(sent_count), 0) as total_sent,
+        IFNULL(SUM(failed_count), 0) as total_failed
+        FROM campaign_reports");
+} else {
+    $stats_stmt = $pdo->prepare("SELECT 
+        COUNT(*) as total_campaigns,
+        IFNULL(SUM(total_recipients), 0) as total_recipients,
+        IFNULL(SUM(sent_count), 0) as total_sent,
+        IFNULL(SUM(failed_count), 0) as total_failed
+        FROM campaign_reports WHERE user_id = ?");
+    $stats_stmt->execute([$user_id]);
+}
+$summary = $stats_stmt->fetch(PDO::FETCH_ASSOC);
+
+$total_campaigns = (int)$summary['total_campaigns'];
+$total_recipients = (int)$summary['total_recipients'];
+$total_sent = (int)$summary['total_sent'];
+$total_failed = (int)$summary['total_failed'];
+
+// Calculate overall delivery success rate
+$delivery_rate = ($total_recipients > 0) ? round(($total_sent / $total_recipients) * 100) : 0;
+
+// Fetch campaign history (last 50 reports)
+if ($is_admin) {
+    $sql = "SELECT r.*, u.username FROM campaign_reports r 
+            JOIN users u ON r.user_id = u.id 
+            ORDER BY r.sent_at DESC LIMIT 50";
+    $stmt = $pdo->query($sql);
+} else {
+    $sql = "SELECT * FROM campaign_reports 
+            WHERE user_id = ? 
+            ORDER BY sent_at DESC LIMIT 50";
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute([$user_id]);
+}
+$reports = $stmt->fetchAll(PDO::FETCH_ASSOC);
+?>
+
+<!-- 1. Header & Summary Bar -->
+<div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
+    <div>
+        <h3 class="h4 fw-bold text-dark mb-1">📈 Campaign Reports</h3>
+        <p class="text-secondary small mb-0">
+            <?php echo $is_admin ? "System-wide delivery analytics and aggregated campaign history." : "Detailed delivery logs and performance metrics for your sent campaigns."; ?>
+        </p>
+    </div>
+    <div class="d-flex align-items-center gap-2">
+        <a href="actions/export_csv.php?type=reports" class="btn btn-outline-secondary d-inline-flex align-items-center gap-2 px-3 py-2 rounded-pill shadow-sm fw-semibold">
+            <span>⬇️</span> Export Reports CSV
+        </a>
+        <a href="send.php" class="btn btn-primary d-inline-flex align-items-center gap-2 px-3 py-2 rounded-pill shadow-sm fw-semibold">
+            <span>🚀</span> Start New Campaign
+        </a>
+    </div>
+</div>
+
+<!-- 2. KPI Summary Cards -->
+<div class="row g-3 mb-4">
+    <div class="col-12 col-sm-6 col-xl-3">
+        <div class="report-kpi-card d-flex align-items-center justify-content-between">
+            <div>
+                <div class="report-kpi-label">Total Campaigns</div>
+                <div class="report-kpi-num"><?php echo number_format($total_campaigns); ?></div>
+            </div>
+            <div class="kpi-icon-pill bg-primary-subtle text-primary">📊</div>
+        </div>
+    </div>
+    <div class="col-12 col-sm-6 col-xl-3">
+        <div class="report-kpi-card d-flex align-items-center justify-content-between">
+            <div>
+                <div class="report-kpi-label">Emails Delivered</div>
+                <div class="report-kpi-num text-success"><?php echo number_format($total_sent); ?></div>
+            </div>
+            <div class="kpi-icon-pill bg-success-subtle text-success">✓</div>
+        </div>
+    </div>
+    <div class="col-12 col-sm-6 col-xl-3">
+        <div class="report-kpi-card d-flex align-items-center justify-content-between">
+            <div>
+                <div class="report-kpi-label">Avg Delivery Rate</div>
+                <div class="report-kpi-num text-primary"><?php echo $delivery_rate; ?>%</div>
+            </div>
+            <div class="kpi-icon-pill bg-info-subtle text-info" style="background:#f0fdfa; color:#0d9488;">⚡</div>
+        </div>
+    </div>
+    <div class="col-12 col-sm-6 col-xl-3">
+        <div class="report-kpi-card d-flex align-items-center justify-content-between">
+            <div>
+                <div class="report-kpi-label">Failed Deliveries</div>
+                <div class="report-kpi-num text-danger"><?php echo number_format($total_failed); ?></div>
+            </div>
+            <div class="kpi-icon-pill bg-danger-subtle text-danger">✕</div>
+        </div>
+    </div>
+</div>
+
+<!-- 3. Performance Trend Chart Card -->
+<div class="reports-chart-card mb-4">
+    <div class="chart-header d-flex justify-content-between align-items-center">
+        <div>
+            <h5 class="h6 fw-bold mb-0 text-dark">Performance Trends (Last 10 Days)</h5>
+            <span class="small text-muted">Daily breakdown of successfully delivered vs. failed transmissions</span>
+        </div>
+    </div>
+    <div class="p-3 p-md-4">
+        <div style="position: relative; height: 320px; width: 100%;">
+            <canvas id="reportsChart"></canvas>
+            <div id="chartEmptyPlaceholder" class="text-center py-5 text-muted d-none">
+                <div class="fs-1 mb-2">📊</div>
+                No campaign activity logged in the last 10 days. Send a campaign to populate analytics!
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 4. Detailed History Table Card -->
+<div class="card border-0 shadow-sm rounded-4 overflow-hidden">
+    <div class="card-header bg-white py-3 px-3 px-md-4 border-bottom d-flex flex-column flex-sm-row justify-content-between align-items-sm-center gap-2">
+        <div class="d-flex align-items-center gap-2">
+            <h5 class="h6 fw-bold mb-0 text-dark">Campaign Delivery History</h5>
+            <span class="badge bg-light text-secondary border">Recent 50</span>
+        </div>
+        <!-- Live Search Box -->
+        <div class="input-group" style="max-width: 260px;">
+            <span class="input-group-text bg-light border-end-0">🔍</span>
+            <input type="text" id="reportSearchInput" class="form-control form-control-sm border-start-0 bg-light" placeholder="Search reports...">
+        </div>
+    </div>
+
+    <div class="table-responsive">
+        <table class="table reports-table mb-0 align-middle">
+            <thead>
+                <tr>
+                    <th>Date & Time</th>
+                    <?php if ($is_admin) echo "<th>User</th>"; ?>
+                    <th>Template</th>
+                    <th>Target List</th>
+                    <th>Audience</th>
+                    <th>Delivered</th>
+                    <th>Opens</th>
+                    <th>Clicks</th>
+                    <th>Success Rate</th>
+                </tr>
+            </thead>
+            <tbody id="reportsTableBody">
+                <?php if (!empty($reports)): ?>
+                    <?php foreach ($reports as $row): ?>
+                        <?php 
+                            $r_total = (int)$row['total_recipients'];
+                            $r_sent = (int)$row['sent_count'];
+                            $r_failed = (int)$row['failed_count'];
+                            $r_rate = ($r_total > 0) ? round(($r_sent / $r_total) * 100) : 0;
+                            $rate_color = ($r_rate >= 90) ? 'bg-success' : (($r_rate >= 70) ? 'bg-warning' : 'bg-danger');
+                        ?>
+                        <tr>
+                            <td class="text-nowrap text-secondary font-monospace small">
+                                <?php echo htmlspecialchars($row['sent_at']); ?>
+                            </td>
+                            <?php if ($is_admin): ?>
+                                <td>
+                                    <span class="badge bg-light text-dark border">
+                                        <?php echo htmlspecialchars($row['username'] ?? 'User'); ?>
+                                    </span>
+                                </td>
+                            <?php endif; ?>
+                            <td>
+                                <strong class="text-dark d-flex align-items-center gap-1">
+                                    <span>📄</span> <?php echo htmlspecialchars($row['template_name']); ?>
+                                    <?php if (!empty($row['is_ab_test'])): ?>
+                                        <?php
+                                            $ab_eval = evaluate_ab_winner(
+                                                (int)$row['sent_count_a'], (int)$row['open_count_a'],
+                                                (int)$row['sent_count_b'], (int)$row['open_count_b']
+                                            );
+                                        ?>
+                                        <div class="mt-2 p-2 bg-light border rounded-3 small">
+                                            <div class="d-flex justify-content-between align-items-center mb-1">
+                                                <span class="badge bg-secondary-subtle text-secondary border">🧪 A/B Split Test</span>
+                                                <?php if ($ab_eval['winner'] === 'A'): ?>
+                                                    <span class="badge bg-success-subtle text-success border border-success-subtle">🏆 Subject A Won (+<?php echo round($ab_eval['rate_a'] - $ab_eval['rate_b'], 1); ?>%)</span>
+                                                <?php elseif ($ab_eval['winner'] === 'B'): ?>
+                                                    <span class="badge bg-success-subtle text-success border border-success-subtle">🏆 Subject B Won (+<?php echo round($ab_eval['rate_b'] - $ab_eval['rate_a'], 1); ?>%)</span>
+                                                <?php else: ?>
+                                                    <span class="badge bg-light text-muted border">Tied / In Progress</span>
+                                                <?php endif; ?>
+                                            </div>
+                                            <div class="mb-1 text-truncate">
+                                                <strong class="text-primary">A:</strong> "<?php echo htmlspecialchars($row['subject_a']); ?>" 
+                                                <span class="text-muted">(<?php echo $ab_eval['rate_a']; ?>% open)</span>
+                                            </div>
+                                            <div class="text-truncate">
+                                                <strong class="text-danger">B:</strong> "<?php echo htmlspecialchars($row['subject_b']); ?>" 
+                                                <span class="text-muted">(<?php echo $ab_eval['rate_b']; ?>% open)</span>
+                                            </div>
+                                        </div>
+                                    <?php endif; ?>
+                                </strong>
+                            </td>
+                            <td class="text-secondary">
+                                <?php echo htmlspecialchars($row['list_name']); ?>
+                            </td>
+
+                            <!-- 1. Audience -->
+                            <td>
+                                <span class="fw-semibold"><?php echo number_format($r_total); ?></span>
+                            </td>
+
+                            <!-- 2. Delivered -->
+                            <td>
+                                <span class="badge bg-success-subtle text-success border border-success-subtle rounded-pill px-2 py-1">
+                                    ✓ <?php echo number_format($r_sent); ?>
+                                </span>
+                            </td>
+
+                            <!-- 3. Opens & Open Rate -->
+                            <td>
+                                <?php 
+                                    $unique_opens = (int)($row['unique_open_count'] ?? 0);
+                                    $open_pct = ($r_sent > 0) ? round(($unique_opens / $r_sent) * 100) : 0;
+                                ?>
+                                <span class="badge bg-info-subtle text-info border border-info-subtle rounded-pill px-2 py-1">
+                                    👁️ <?php echo $unique_opens; ?> (<?php echo $open_pct; ?>%)
+                                </span>
+                            </td>
+
+                            <!-- 4. Clicks & Click Rate -->
+                            <td>
+                                <?php 
+                                    $unique_clicks = (int)($row['unique_click_count'] ?? 0);
+                                    $click_pct = ($r_sent > 0) ? round(($unique_clicks / $r_sent) * 100) : 0;
+                                ?>
+                                <span class="badge bg-purple-subtle text-purple border border-purple-subtle rounded-pill px-2 py-1" style="background:#faf5ff; color:#a855f7;">
+                                    🔗 <?php echo $unique_clicks; ?> (<?php echo $click_pct; ?>%)
+                                </span>
+                            </td>
+
+                            <!-- 5. Delivery Success Rate -->
+                            <td>
+                                <div class="rate-progress-wrapper">
+                                    <div class="d-flex justify-content-between small text-muted">
+                                        <span class="fw-semibold text-dark"><?php echo $r_rate; ?>%</span>
+                                    </div>
+                                    <div class="rate-progress">
+                                        <div class="<?php echo $rate_color; ?> h-100" style="width: <?php echo $r_rate; ?>%;"></div>
+                                    </div>
+                                </div>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                <?php else: ?>
+                    <tr>
+                        <td colspan="<?php echo $is_admin ? 9 : 8; ?>" class="text-center py-5 text-muted">
+                            <div class="fs-1 mb-2">📈</div>
+                            <h6>No campaign reports recorded yet</h6>
+                            <p class="small text-secondary mb-3">Once you send campaigns, detailed deliverability reports will appear here.</p>
+                            <a href="send.php" class="btn btn-primary btn-sm rounded-pill px-3">
+                                🚀 Send Your First Campaign
+                            </a>
+                        </td>
+                    </tr>
+                <?php endif; ?>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- Dedicated Script for Reports Tab -->
+<script src="assets/js/reports.js"></script>
+
+<?php include 'inc/footer.php'; ?>
