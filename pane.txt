@@ -1,0 +1,3050 @@
+// ignore_for_file: duplicate_ignore, deprecated_member_use
+
+import 'dart:collection';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:window_manager/window_manager.dart';
+
+import '../models/profile.dart';
+import '../models/browser_tab.dart';
+import '../models/user_script.dart';
+import '../models/api_log.dart';
+import '../models/zapped_element.dart';
+import '../models/api_rewrite_rule.dart';
+
+import '../services/network_sanitation_service.dart';
+import '../services/profile_service.dart';
+import '../services/environment_service.dart';
+import '../services/ad_blocker_service.dart';
+import '../services/favicon_service.dart';
+import '../services/session_local_privacy_service.dart';
+import '../widgets/session_local_privacy_dialog.dart';
+import '../services/zoom_service.dart';
+import '../services/omnibox_service.dart';
+import '../services/user_agent_service.dart';
+import '../services/app_profile_service.dart';
+import '../services/script_injector_service.dart';
+import '../services/api_sniffer_service.dart';
+import '../services/element_zapper_service.dart';
+import '../services/media_spoofing_service.dart';
+import '../services/canvas_spoofing_service.dart';
+import '../services/api_rewriter_service.dart';
+import '../services/location_spoofing_service.dart';
+import '../services/proxy_service.dart';
+import '../services/media_superpowers_service.dart';
+import '../services/download_manager_service.dart';
+import '../services/webrtc_shield_service.dart';
+import '../services/youtube_downloader_service.dart';
+import '../services/timezone_locale_service.dart';
+import '../services/deep_anti_fingerprint_service.dart';
+import '../services/browser_settings_service.dart';
+import '../services/doh_service.dart';
+import '../services/etag_privacy_service.dart';
+import '../services/webrtc_candidate_filter_service.dart';
+import '../services/telemetry_beacon_service.dart';
+import '../services/advanced_adblock_db_service.dart';
+
+import '../widgets/advanced_adblock_manager_dialog.dart';
+import '../widgets/telemetry_beacon_dialog.dart';
+import '../widgets/auto_cleanup_webrtc_dialog.dart';
+import '../widgets/network_cache_privacy_dialog.dart';
+import '../widgets/find_bar.dart';
+import '../widgets/api_sniffer_panel.dart';
+import '../widgets/zapper_panel.dart';
+import '../widgets/proxy_manager_dialog.dart';
+import '../widgets/timezone_locale_dialog.dart';
+import '../widgets/deep_fingerprint_dialog.dart';
+import '../widgets/network_sanitation_dialog.dart';
+import '../services/hardware_display_shield_service.dart';
+import '../widgets/hardware_display_shield_dialog.dart';
+import '../services/workspace_session_service.dart'; // <--- ADD THIS
+import '../widgets/workspace_snapshots_dialog.dart'; // <--- ADD THIS
+
+class BrowserPane extends StatefulWidget {
+  final String paneId;
+  final String appProfile;
+  final bool isSplit;
+  final VoidCallback onToggleSplit;
+
+  const BrowserPane({
+    super.key,
+    required this.paneId,
+    required this.appProfile,
+    required this.isSplit,
+    required this.onToggleSplit,
+  });
+
+  @override
+  State<BrowserPane> createState() => _BrowserPaneState();
+}
+
+class _BrowserPaneState extends State<BrowserPane> {
+  WebViewEnvironment? _isolatedEnvironment;
+  bool _isLoadingEnvironment = true;
+  bool _isAuthDialogOpen = false;
+  ProxyItem? _activeProxy;
+
+  final Map<String, int> _proxyAuthRetries = {};
+
+  // --- TAB MANAGEMENT ---
+  final List<BrowserTab> _tabs = [];
+  int _currentTabIndex = 0;
+
+  final TextEditingController _urlController = TextEditingController();
+  List<BrowserProfile> _profiles = [];
+
+  BrowserTab get activeTab => _tabs[_currentTabIndex];
+
+  @override
+  void initState() {
+    super.initState();
+    // Start with a safe first tab
+    final initialTab = BrowserTab(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      url: 'https://google.com',
+    );
+    _tabs.add(initialTab);
+    _currentTabIndex = 0;
+    _urlController.text = initialTab.url;
+
+    _loadSavedProfiles();
+    _initIsolatedEnvironment();
+    _loadInitialTabPreferences(initialTab);
+  }
+
+  Future<void> _loadInitialTabPreferences(BrowserTab initialTab) async {
+    await BrowserSettingsService.loadSettingsIntoTab(
+      widget.appProfile,
+      initialTab,
+    );
+
+    // Check if Auto-Restore is enabled and load previously open tabs!
+    final autoRestore = await WorkspaceSessionService.isAutoRestoreEnabled(
+      widget.appProfile,
+    );
+    if (autoRestore) {
+      final savedSession = await WorkspaceSessionService.loadPaneTabs(
+        widget.appProfile,
+        widget.paneId,
+      );
+      if (savedSession != null && savedSession.tabs.isNotEmpty) {
+        final List<BrowserTab> restoredTabs = [];
+        for (int i = 0; i < savedSession.tabs.length; i++) {
+          final item = savedSession.tabs[i];
+          final t = BrowserTab(
+            id: '${DateTime.now().millisecondsSinceEpoch}_$i',
+            url: item.url,
+            title: item.title,
+            isMobileView: item.isMobileView,
+          );
+          await BrowserSettingsService.loadSettingsIntoTab(
+            widget.appProfile,
+            t,
+          );
+          t.isMobileView = item.isMobileView;
+          restoredTabs.add(t);
+        }
+
+        if (mounted) {
+          setState(() {
+            _tabs
+              ..clear()
+              ..addAll(restoredTabs);
+            _currentTabIndex = savedSession.activeIndex.clamp(
+              0,
+              _tabs.length - 1,
+            );
+            _urlController.text = activeTab.url;
+          });
+        }
+        return;
+      }
+    }
+
+    if (mounted) setState(() {});
+  }
+
+  /// Auto-saves the current pane's open tabs to disk
+  void _persistCurrentPaneTabs() {
+    WorkspaceSessionService.savePaneTabs(
+      widget.appProfile,
+      widget.paneId,
+      _tabs,
+      _currentTabIndex,
+    );
+  }
+
+  /// Opens the Workspace Snapshots & Auto-Restore Manager
+  void _showWorkspaceSnapshotsDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => WorkspaceSnapshotsDialog(
+        appProfile: widget.appProfile,
+        onLoadSnapshot: (_) {
+          // Reboot the profile window to cleanly restore both Left & Right panes and split ratio!
+          _restartProfileWindow();
+        },
+      ),
+    );
+  }
+
+  Future<void> _initIsolatedEnvironment() async {
+    _activeProxy = await ProxyManagerService.getActiveProxy(
+      widget.paneId,
+      widget.appProfile,
+    );
+
+    final env = await EnvironmentService.getIsolatedEnvironment(
+      widget.paneId,
+      widget.appProfile,
+    );
+
+    LocalProxyBridge.setAuthCallback(
+      '${widget.appProfile}_${widget.paneId}',
+      _showPreFilledProxyAuthDialog,
+    );
+
+    if (mounted) {
+      setState(() {
+        _isolatedEnvironment = env;
+        _isLoadingEnvironment = false;
+      });
+    }
+  }
+
+  Future<void> _loadSavedProfiles() async {
+    final profiles = await ProfileService.loadProfiles(widget.appProfile);
+    setState(() => _profiles = profiles);
+  }
+
+  // --- TAB FUNCTIONS ---
+  void _addNewTab([String url = 'https://google.com']) {
+    final newTab = BrowserTab(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      url: url,
+    );
+    if (_tabs.isNotEmpty) {
+      BrowserSettingsService.copySettings(activeTab, newTab);
+    }
+    setState(() {
+      _tabs.add(newTab);
+      _currentTabIndex = _tabs.length - 1;
+      _urlController.text = url;
+    });
+
+    BrowserSettingsService.loadSettingsIntoTab(widget.appProfile, newTab).then((
+      _,
+    ) {
+      if (mounted) setState(() {});
+    });
+    _persistCurrentPaneTabs();
+  }
+
+  void _switchTab(int index) {
+    setState(() {
+      _currentTabIndex = index;
+      _urlController.text = activeTab.url;
+    });
+    _persistCurrentPaneTabs();
+  }
+
+  void _closeTab(int index) {
+    // 1. If closing a Burner Tab, vaporize its cookies & storage immediately!
+    final tabToClose = _tabs[index];
+    if (tabToClose.isBurnerTab) {
+      SessionLocalPrivacyService.wipeBurnerTabData(
+        controller: tabToClose.webViewController,
+        tabUrl: tabToClose.url,
+        environment: _isolatedEnvironment,
+      );
+    }
+
+    // 2. Remove the tab from the list
+    setState(() {
+      if (_tabs.length == 1) {
+        final resetTab = BrowserTab(
+          id: DateTime.now().millisecondsSinceEpoch.toString(),
+        );
+        BrowserSettingsService.loadSettingsIntoTab(widget.appProfile, resetTab);
+        _tabs[0] = resetTab;
+        _urlController.text = _tabs[0].url;
+      } else {
+        if (index < _currentTabIndex) {
+          _currentTabIndex--;
+        } else if (index == _currentTabIndex && index == _tabs.length - 1) {
+          _currentTabIndex--;
+        }
+        _tabs.removeAt(index);
+        _urlController.text = activeTab.url;
+      }
+    });
+
+    // 3. Save the updated tab list AFTER the tab has been removed!
+    _persistCurrentPaneTabs(); // <--- PUT IT HERE AT THE BOTTOM!
+  }
+
+  // --- URL LOADING ---
+  void _loadUrl(String input) {
+    if (input.isEmpty) return;
+    var finalUrl = OmniboxService.parseInput(input);
+
+    if (activeTab.isUrlCleanerActive) {
+      finalUrl = NetworkSanitationService.cleanUrl(finalUrl);
+    }
+
+    activeTab.webViewController?.loadUrl(
+      urlRequest: URLRequest(url: WebUri(finalUrl)),
+    );
+  }
+
+  // --- CHANGE & SAVE PER-SITE ZOOM ---
+  Future<void> _changeSiteZoom(double newZoom) async {
+    final savedZoom = await ZoomService.saveZoomForSite(
+      widget.appProfile,
+      activeTab.url,
+      newZoom,
+    );
+    if (mounted) {
+      setState(() {
+        activeTab.zoom = savedZoom;
+      });
+    }
+    await ZoomService.applyZoom(activeTab.webViewController, savedZoom);
+  }
+
+  // --- NETWORK & CACHE PRIVACY DIALOG ---
+  void _showNetworkCachePrivacyDialog() async {
+    final dohEnabled = await DohService.isDohEnabled(
+      widget.paneId,
+      widget.appProfile,
+    );
+    final dohTemplate = await DohService.getDohTemplate(
+      widget.paneId,
+      widget.appProfile,
+    );
+
+    if (!mounted) return;
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => NetworkCachePrivacyDialog(
+        initialDohEnabled: dohEnabled,
+        initialDohTemplate: dohTemplate,
+        initialEtagShield: activeTab.isEtagShieldActive,
+      ),
+    );
+
+    if (result != null) {
+      final bool newDohEnabled = result['dohEnabled'] as bool;
+      final String newDohTemplate = result['dohTemplate'] as String;
+      final bool newEtagShield = result['etagShield'] as bool;
+      final bool dohChanged = result['dohChanged'] as bool;
+
+      setState(() {
+        activeTab.isEtagShieldActive = newEtagShield;
+      });
+
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isEtagShieldActive',
+        newEtagShield,
+      );
+      await DohService.setDohConfig(
+        paneId: widget.paneId,
+        appProfile: widget.appProfile,
+        enabled: newDohEnabled,
+        template: newDohTemplate,
+      );
+
+      await EtagPrivacyService.syncEtagShield(
+        activeTab.webViewController,
+        newEtagShield,
+      );
+
+      // If Chromium DNS startup arguments changed, restart profile window to apply!
+      if (dohChanged) {
+        _restartProfileWindow();
+      }
+    }
+  }
+
+  // --- ADVANCED AD-BLOCKER MANAGER DIALOG ---
+  void _showAdvancedAdBlockManagerDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AdvancedAdBlockManagerDialog(
+        currentSiteUrl: activeTab.url,
+        onWhitelistChanged: () {
+          setState(() {});
+          activeTab.webViewController?.reload();
+        },
+      ),
+    );
+  }
+
+  // --- TELEMETRY & BEACON SHIELD DIALOG ---
+  void _showTelemetryBeaconDialog() async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => TelemetryBeaconDialog(
+        initialBeaconBlocker: activeTab.isBeaconBlockerActive,
+        initialGpcDnt: activeTab.isGpcDntActive,
+      ),
+    );
+
+    if (result != null) {
+      final bool newBeaconBlocker = result['beaconBlocker'] as bool;
+      final bool newGpcDnt = result['gpcDnt'] as bool;
+
+      setState(() {
+        activeTab.isBeaconBlockerActive = newBeaconBlocker;
+        activeTab.isGpcDntActive = newGpcDnt;
+      });
+
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isBeaconBlockerActive',
+        newBeaconBlocker,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isGpcDntActive',
+        newGpcDnt,
+      );
+
+      await TelemetryBeaconService.syncTelemetryConfig(
+        controller: activeTab.webViewController,
+        beaconBlocker: newBeaconBlocker,
+        gpcDnt: newGpcDnt,
+      );
+    }
+  }
+
+  // --- HARDWARE & DISPLAY SHIELD DIALOG ---
+  void _showHardwareDisplayShieldDialog() async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => HardwareDisplayShieldDialog(
+        initialEnabled: activeTab.isDisplayShieldActive,
+        initialWidth: activeTab.spoofedScreenWidth,
+        initialHeight: activeTab.spoofedScreenHeight,
+        initialDpr: activeTab.spoofedDevicePixelRatio, // <--- with 'f'
+        initialSpeechShield: activeTab.isSpeechShieldActive,
+        initialWebglNoise: activeTab.isWebglNoiseActive,
+        initialTimingShield: activeTab.isTimingDegradationActive,
+        initialTimingMs: activeTab.timingPrecisionMs,
+      ),
+    );
+
+    if (result != null) {
+      setState(() {
+        activeTab.isDisplayShieldActive = result['enabled'] as bool;
+        activeTab.spoofedScreenWidth = result['width'] as int;
+        activeTab.spoofedScreenHeight = result['height'] as int;
+        activeTab.spoofedDevicePixelRatio =
+            result['dpr'] as double; // <--- with 'f'
+        activeTab.isSpeechShieldActive = result['speechShield'] as bool;
+        activeTab.isWebglNoiseActive = result['webglNoise'] as bool;
+        activeTab.isTimingDegradationActive = result['timingShield'] as bool;
+        activeTab.timingPrecisionMs = result['timingMs'] as int;
+      });
+
+      // Auto-save persistent preferences
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isDisplayShieldActive',
+        activeTab.isDisplayShieldActive,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedScreenWidth',
+        activeTab.spoofedScreenWidth,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedScreenHeight',
+        activeTab.spoofedScreenHeight,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedDevicePixelRatio',
+        activeTab.spoofedDevicePixelRatio,
+      ); // <--- with 'f'
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isSpeechShieldActive',
+        activeTab.isSpeechShieldActive,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isWebglNoiseActive',
+        activeTab.isWebglNoiseActive,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isTimingDegradationActive',
+        activeTab.isTimingDegradationActive,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'timingPrecisionMs',
+        activeTab.timingPrecisionMs,
+      );
+
+      await HardwareDisplayShieldService.syncDisplayShieldConfig(
+        controller: activeTab.webViewController,
+        enabled: activeTab.isDisplayShieldActive,
+        width: activeTab.spoofedScreenWidth,
+        height: activeTab.spoofedScreenHeight,
+        dpr: activeTab.spoofedDevicePixelRatio, // <--- with 'f'
+        speechShield: activeTab.isSpeechShieldActive,
+        webglNoise: activeTab.isWebglNoiseActive,
+        timingShield: activeTab.isTimingDegradationActive,
+        timingMs: activeTab.timingPrecisionMs,
+      );
+
+      activeTab.webViewController?.reload();
+    }
+  }
+
+  // --- SESSION & LOCAL PRIVACY DIALOG ---
+  void _showSessionLocalPrivacyDialog() async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => SessionLocalPrivacyDialog(
+        initialBurner: activeTab.isBurnerTab,
+        initialClipboardGuard: activeTab.isClipboardGuardActive,
+        initialSensorLockdown: activeTab.isSensorLockdownActive,
+      ),
+    );
+
+    if (result != null) {
+      setState(() {
+        activeTab.isBurnerTab = result['isBurner'] as bool;
+        activeTab.isClipboardGuardActive = result['clipboardGuard'] as bool;
+        activeTab.isSensorLockdownActive = result['sensorLockdown'] as bool;
+      });
+
+      // Auto-save persistent preferences
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isClipboardGuardActive',
+        activeTab.isClipboardGuardActive,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isSensorLockdownActive',
+        activeTab.isSensorLockdownActive,
+      );
+
+      await SessionLocalPrivacyService.syncPrivacyConfig(
+        controller: activeTab.webViewController,
+        clipboardGuard: activeTab.isClipboardGuardActive,
+        sensorLockdown: activeTab.isSensorLockdownActive,
+      );
+    }
+  }
+
+  // --- NETWORK SANITATION DIALOG ---
+  void _showNetworkSanitationDialog() async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => NetworkSanitationDialog(
+        initialUrlCleaner: activeTab.isUrlCleanerActive,
+        initialReferrerStripper: activeTab.isReferrerStripperActive,
+        initialThirdPartyBlock: activeTab.isThirdPartyCookieBlocked,
+      ),
+    );
+
+    if (result != null) {
+      setState(() {
+        activeTab.isUrlCleanerActive = result['urlCleaner'] as bool;
+        activeTab.isReferrerStripperActive = result['referrerStripper'] as bool;
+        activeTab.isThirdPartyCookieBlocked = result['thirdPartyBlock'] as bool;
+      });
+
+      // Auto-save settings
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isUrlCleanerActive',
+        activeTab.isUrlCleanerActive,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isReferrerStripperActive',
+        activeTab.isReferrerStripperActive,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isThirdPartyCookieBlocked',
+        activeTab.isThirdPartyCookieBlocked,
+      );
+
+      await activeTab.webViewController?.setSettings(
+        settings: InAppWebViewSettings(
+          thirdPartyCookiesEnabled: !activeTab.isThirdPartyCookieBlocked,
+        ),
+      );
+
+      await NetworkSanitationService.syncSanitation(
+        controller: activeTab.webViewController,
+        stripReferrer: activeTab.isReferrerStripperActive,
+        cleanUrls: activeTab.isUrlCleanerActive,
+      );
+    }
+  }
+
+  // --- DEEP ANTI-FINGERPRINT DIALOG ---
+  void _showDeepFingerprintDialog() async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => DeepFingerprintDialog(
+        initialEnabled: activeTab.isDeepFpActive,
+        initialVendor: activeTab.spoofedGpuVendor,
+        initialRenderer: activeTab.spoofedGpuRenderer,
+        initialCores: activeTab.spoofedCores,
+        initialRam: activeTab.spoofedRam,
+      ),
+    );
+
+    if (result != null) {
+      setState(() {
+        activeTab.isDeepFpActive = result['enabled'] as bool;
+        activeTab.spoofedGpuVendor = result['vendor'] as String;
+        activeTab.spoofedGpuRenderer = result['renderer'] as String;
+        activeTab.spoofedCores = result['cores'] as int;
+        activeTab.spoofedRam = result['ram'] as int;
+      });
+
+      // Auto-save settings
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isDeepFpActive',
+        activeTab.isDeepFpActive,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedGpuVendor',
+        activeTab.spoofedGpuVendor,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedGpuRenderer',
+        activeTab.spoofedGpuRenderer,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedCores',
+        activeTab.spoofedCores,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedRam',
+        activeTab.spoofedRam,
+      );
+
+      await DeepAntiFingerprintService.syncDeepFingerprint(
+        controller: activeTab.webViewController,
+        enabled: activeTab.isDeepFpActive,
+        vendor: activeTab.spoofedGpuVendor,
+        renderer: activeTab.spoofedGpuRenderer,
+        cores: activeTab.spoofedCores,
+        ram: activeTab.spoofedRam,
+      );
+
+      activeTab.webViewController?.reload();
+    }
+  }
+
+  void _showPreFilledProxyAuthDialog() async {
+    if (_isAuthDialogOpen || !mounted) return;
+    _isAuthDialogOpen = true;
+
+    _activeProxy = await ProxyManagerService.getActiveProxy(
+      widget.paneId,
+      widget.appProfile,
+    );
+    if (!mounted) {
+      _isAuthDialogOpen = false;
+      return;
+    }
+
+    final userCtrl = TextEditingController(text: _activeProxy?.username ?? '');
+    final passCtrl = TextEditingController(text: _activeProxy?.password ?? '');
+
+    final credentials = await showDialog<Map<String, String>>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.security, color: Colors.orangeAccent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Sign in to Proxy (${_activeProxy?.name ?? _activeProxy?.hostPort ?? ""})',
+                style: const TextStyle(
+                  color: Colors.orangeAccent,
+                  fontSize: 16,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'The proxy ${_activeProxy?.hostPort ?? ""} requires a username and password.',
+                style: const TextStyle(fontSize: 13, color: Colors.white70),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: userCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Username (Pre-filled from active proxy)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: passCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Password (Pre-filled from active proxy)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, null),
+            child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.orangeAccent,
+              foregroundColor: Colors.black,
+            ),
+            onPressed: () {
+              Navigator.pop(context, {
+                'user': userCtrl.text.trim(),
+                'pass': passCtrl.text.trim(),
+              });
+            },
+            child: const Text('Sign in'),
+          ),
+        ],
+      ),
+    );
+
+    _isAuthDialogOpen = false;
+
+    if (credentials != null && _activeProxy != null) {
+      final updatedProxy = _activeProxy!.copyWith(
+        username: credentials['user']!,
+        password: credentials['pass']!,
+      );
+      await ProxyManagerService.saveProxy(updatedProxy);
+      await ProxyManagerService.assignProxy(
+        widget.paneId,
+        widget.appProfile,
+        updatedProxy,
+      );
+      _activeProxy = updatedProxy;
+
+      activeTab.webViewController?.reload();
+    }
+  }
+
+  // --- DEEP CLEAR SITE DATA FOR CURRENT TAB ONLY ---
+  Future<void> _clearCurrentTabSiteData() async {
+    final controller = activeTab.webViewController;
+    if (controller == null) return;
+
+    final currentWebUri = await controller.getUrl() ?? WebUri(activeTab.url);
+    final urlString = currentWebUri.toString();
+    if (urlString.isEmpty || urlString == 'about:blank') return;
+
+    try {
+      final cookieManager = CookieManager.instance(
+        webViewEnvironment: _isolatedEnvironment,
+      );
+
+      final uri = Uri.parse(urlString);
+      final host = uri.host;
+      final parts = host.split('.');
+      final rootDomain = parts.length >= 2
+          ? parts.sublist(parts.length - 2).join('.')
+          : host;
+
+      final cookies = await cookieManager.getCookies(
+        url: currentWebUri,
+        webViewController: controller,
+      );
+
+      for (final cookie in cookies) {
+        await cookieManager.deleteCookie(
+          url: currentWebUri,
+          name: cookie.name,
+          path: cookie.path ?? '/',
+          domain: cookie.domain,
+          webViewController: controller,
+        );
+        await cookieManager.deleteCookie(
+          url: currentWebUri,
+          name: cookie.name,
+          path: '/',
+          webViewController: controller,
+        );
+      }
+
+      await cookieManager.deleteCookies(
+        url: currentWebUri,
+        domain: host,
+        path: '/',
+        webViewController: controller,
+      );
+      if (rootDomain.isNotEmpty) {
+        await cookieManager.deleteCookies(
+          url: currentWebUri,
+          domain: rootDomain,
+          path: '/',
+          webViewController: controller,
+        );
+        await cookieManager.deleteCookies(
+          url: currentWebUri,
+          domain: '.$rootDomain',
+          path: '/',
+          webViewController: controller,
+        );
+      }
+
+      await controller.evaluateJavascript(
+        source: r"""
+          (async function() {
+            try { localStorage.clear(); } catch(e) {}
+            try { sessionStorage.clear(); } catch(e) {}
+            try {
+              const cookies = document.cookie.split(';');
+              const hostParts = window.location.hostname.split('.');
+              const rootDom = hostParts.slice(-2).join('.');
+              for (let i = 0; i < cookies.length; i++) {
+                const name = cookies[i].split('=')[0].trim();
+                document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/';
+                document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;domain=' + window.location.hostname;
+                document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;domain=.' + rootDom;
+              }
+            } catch(e) {}
+            try {
+              if (window.indexedDB && indexedDB.databases) {
+                const dbs = await indexedDB.databases();
+                for (const db of dbs) {
+                  if (db.name) indexedDB.deleteDatabase(db.name);
+                }
+              }
+            } catch(e) {}
+            try {
+              if (window.caches) {
+                const keys = await caches.keys();
+                for (const key of keys) {
+                  await caches.delete(key);
+                }
+              }
+            } catch(e) {}
+            try {
+              if (navigator.serviceWorker) {
+                const regs = await navigator.serviceWorker.getRegistrations();
+                for (const reg of regs) {
+                  await reg.unregister();
+                }
+              }
+            } catch(e) {}
+          })();
+        """,
+      );
+    } catch (e) {
+      debugPrint('Error clearing site data: $e');
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Cleared all cookies & site data for: ${activeTab.title}',
+          ),
+          duration: const Duration(seconds: 2),
+          backgroundColor: Colors.amber[800],
+        ),
+      );
+    }
+
+    await controller.reload();
+  }
+
+  void _showSaveProfileDialog() {
+    final nameController = TextEditingController(text: activeTab.title);
+    showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Save Website Profile'),
+          content: TextField(
+            controller: nameController,
+            decoration: const InputDecoration(
+              hintText: 'Profile Name (e.g., Work Gmail)',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () async {
+                if (nameController.text.isNotEmpty) {
+                  final newProfile = BrowserProfile(
+                    id: DateTime.now().millisecondsSinceEpoch.toString(),
+                    name: nameController.text,
+                    url: _urlController.text,
+                    faviconUrl: FaviconService.getFaviconUrl(
+                      _urlController.text,
+                    ),
+                  );
+                  await ProfileService.saveProfile(
+                    newProfile,
+                    widget.appProfile,
+                  );
+                  await _loadSavedProfiles();
+                }
+                // ignore: use_build_context_synchronously
+                if (mounted) Navigator.pop(context);
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  // --- APP PROFILE MANAGER LOGIC ---
+  void _showProfileManager() async {
+    final profiles = await AppProfileService.getProfiles();
+    final nameController = TextEditingController();
+
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: Text('Browser Profiles (Current: ${widget.appProfile})'),
+          content: SizedBox(
+            width: 300,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ...profiles.map(
+                  (p) => ListTile(
+                    leading: Icon(
+                      Icons.account_circle,
+                      color: p == widget.appProfile ? Colors.blue : Colors.grey,
+                    ),
+                    title: Text(p),
+                    trailing: p == widget.appProfile
+                        ? const Text('Active')
+                        : null,
+                    onTap: () {
+                      Navigator.pop(context);
+                      AppProfileService.launchProfileWindow(p);
+                    },
+                  ),
+                ),
+                const Divider(),
+                TextField(
+                  controller: nameController,
+                  decoration: const InputDecoration(
+                    hintText: 'New Profile Name (e.g. Work)',
+                    icon: Icon(Icons.add),
+                  ),
+                  onSubmitted: (val) async {
+                    if (val.isNotEmpty) {
+                      await AppProfileService.addProfile(val);
+                      // ignore: use_build_context_synchronously
+                      Navigator.pop(context);
+                      AppProfileService.launchProfileWindow(val);
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  // --- CLEANUP & WEBRTC FILTER DIALOG ---
+  void _showAutoCleanupDialog() async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => AutoCleanupWebrtcDialog(
+        paneId: widget.paneId,
+        appProfile: widget.appProfile,
+        initialCandidateFilter: activeTab.isWebRtcCandidateFilterActive,
+      ),
+    );
+
+    if (result != null) {
+      final bool newFilter = result['candidateFilter'] as bool;
+      setState(() {
+        activeTab.isWebRtcCandidateFilterActive = newFilter;
+      });
+
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isWebRtcCandidateFilterActive',
+        newFilter,
+      );
+
+      await WebRtcCandidateFilterService.syncCandidateFilter(
+        activeTab.webViewController,
+        newFilter,
+      );
+    }
+  }
+
+  // --- JAVASCRIPT INJECTOR UI ---
+  void _showScriptEditorDialog() async {
+    final currentUrl = activeTab.url;
+    final domain = ScriptInjectorService.getDomainFromUrl(currentUrl);
+
+    if (domain.isEmpty) return;
+
+    final scripts = await ScriptInjectorService.loadScripts(widget.appProfile);
+    final existingScript = scripts.where((s) => s.domain == domain).firstOrNull;
+
+    final codeController = TextEditingController(
+      text: existingScript?.code ?? '',
+    );
+
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: Text('Custom JS for: $domain'),
+          content: SizedBox(
+            width: 600,
+            child: TextField(
+              controller: codeController,
+              maxLines: 15,
+              style: const TextStyle(
+                fontFamily: 'Consolas',
+                fontSize: 13,
+                color: Colors.greenAccent,
+              ),
+              decoration: const InputDecoration(
+                hintText:
+                    'Write your JavaScript here...\ne.g. document.body.style.backgroundColor = "black";',
+                border: OutlineInputBorder(),
+                filled: true,
+                fillColor: Colors.black87,
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () async {
+                final newScript = CustomScript(
+                  domain: domain,
+                  code: codeController.text,
+                );
+                await ScriptInjectorService.saveScript(
+                  newScript,
+                  widget.appProfile,
+                );
+
+                if (activeTab.webViewController != null) {
+                  activeTab.webViewController!.evaluateJavascript(
+                    source: codeController.text,
+                  );
+                }
+
+                if (context.mounted) Navigator.pop(context);
+              },
+              child: const Text(
+                'Save & Run',
+                style: TextStyle(color: Colors.greenAccent),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  // --- API REWRITER MANAGER UI ---
+  void _showRewriterDialog() async {
+    final urlController = TextEditingController();
+    final jsonController = TextEditingController(text: '{"success": true}');
+
+    showDialog(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: const Text(
+                'API Response Rewriter (Mocking)',
+                style: TextStyle(color: Colors.purpleAccent),
+              ),
+              content: SizedBox(
+                width: 600,
+                child: FutureBuilder<List<ApiRewriteRule>>(
+                  future: ApiRewriterService.loadRules(widget.appProfile),
+                  builder: (context, snapshot) {
+                    final rules = snapshot.data ?? [];
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (rules.isNotEmpty) ...[
+                          const Text(
+                            'Active Rules:',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 8),
+                          ...rules.map(
+                            (r) => ListTile(
+                              title: Text(
+                                r.urlPattern,
+                                style: const TextStyle(
+                                  color: Colors.cyanAccent,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              subtitle: Text(
+                                r.fakeResponse,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: IconButton(
+                                icon: const Icon(
+                                  Icons.delete,
+                                  color: Colors.redAccent,
+                                ),
+                                onPressed: () async {
+                                  await ApiRewriterService.deleteRule(
+                                    r.id,
+                                    widget.appProfile,
+                                  );
+                                  await ApiRewriterService.syncRulesToBrowser(
+                                    activeTab.webViewController,
+                                    widget.appProfile,
+                                  );
+                                  setDialogState(() {});
+                                },
+                              ),
+                            ),
+                          ),
+                          const Divider(),
+                        ],
+                        TextField(
+                          controller: urlController,
+                          decoration: const InputDecoration(
+                            hintText: 'URL matches (e.g., /api/user)',
+                            labelText: 'Target URL snippet',
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: jsonController,
+                          maxLines: 4,
+                          style: const TextStyle(
+                            fontFamily: 'Consolas',
+                            color: Colors.purpleAccent,
+                          ),
+                          decoration: const InputDecoration(
+                            hintText: 'Fake JSON Response',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        ElevatedButton.icon(
+                          icon: const Icon(Icons.add),
+                          label: const Text('Add Rule'),
+                          onPressed: () async {
+                            if (urlController.text.isNotEmpty &&
+                                jsonController.text.isNotEmpty) {
+                              final rule = ApiRewriteRule(
+                                id: DateTime.now().millisecondsSinceEpoch
+                                    .toString(),
+                                urlPattern: urlController.text,
+                                fakeResponse: jsonController.text,
+                                status: 200,
+                              );
+                              await ApiRewriterService.saveRule(
+                                rule,
+                                widget.appProfile,
+                              );
+                              await ApiRewriterService.syncRulesToBrowser(
+                                activeTab.webViewController,
+                                widget.appProfile,
+                              );
+                              urlController.clear();
+                              setDialogState(() {});
+                            }
+                          },
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // --- GPS SPOOFER UI ---
+  void _showLocationSpooferDialog() {
+    final latController = TextEditingController(
+      text: activeTab.spoofedLat.toString(),
+    );
+    final lngController = TextEditingController(
+      text: activeTab.spoofedLng.toString(),
+    );
+
+    showDialog(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: const Text(
+                'Spoof GPS Location',
+                style: TextStyle(color: Colors.greenAccent),
+              ),
+              content: SizedBox(
+                width: 300,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SwitchListTile(
+                      title: const Text('Enable Location Spoofing'),
+                      activeColor: Colors.greenAccent,
+                      value: activeTab.isLocationSpoofed,
+                      onChanged: (val) {
+                        setDialogState(() => activeTab.isLocationSpoofed = val);
+                        setState(() {});
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: latController,
+                      decoration: const InputDecoration(
+                        labelText: 'Latitude (e.g., 35.6586)',
+                        border: OutlineInputBorder(),
+                      ),
+                      keyboardType: TextInputType.number,
+                      enabled: activeTab.isLocationSpoofed,
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: lngController,
+                      decoration: const InputDecoration(
+                        labelText: 'Longitude (e.g., 139.7454)',
+                        border: OutlineInputBorder(),
+                      ),
+                      keyboardType: TextInputType.number,
+                      enabled: activeTab.isLocationSpoofed,
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cancel'),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    setState(() {
+                      activeTab.spoofedLat =
+                          double.tryParse(latController.text) ??
+                          activeTab.spoofedLat;
+                      activeTab.spoofedLng =
+                          double.tryParse(lngController.text) ??
+                          activeTab.spoofedLng;
+                    });
+
+                    // Auto-save settings
+                    await BrowserSettingsService.saveSetting(
+                      widget.appProfile,
+                      'isLocationSpoofed',
+                      activeTab.isLocationSpoofed,
+                    );
+                    await BrowserSettingsService.saveSetting(
+                      widget.appProfile,
+                      'spoofedLat',
+                      activeTab.spoofedLat,
+                    );
+                    await BrowserSettingsService.saveSetting(
+                      widget.appProfile,
+                      'spoofedLng',
+                      activeTab.spoofedLng,
+                    );
+
+                    await LocationSpoofingService.syncLocation(
+                      activeTab.webViewController,
+                      activeTab.isLocationSpoofed,
+                      activeTab.spoofedLat,
+                      activeTab.spoofedLng,
+                    );
+                    activeTab.webViewController?.reload();
+
+                    if (context.mounted) Navigator.pop(context);
+                  },
+                  child: const Text(
+                    'Save & Reload',
+                    style: TextStyle(color: Colors.greenAccent),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // --- TIMEZONE & LOCALE SPOOFER UI ---
+  void _showTimezoneLocaleDialog() async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => TimezoneLocaleDialog(
+        initialEnabled: activeTab.isTzLocaleSpoofed,
+        initialTimezone: activeTab.spoofedTimezone,
+        initialOffset: activeTab.spoofedTzOffset,
+        initialLanguage: activeTab.spoofedLanguage,
+      ),
+    );
+
+    if (result != null) {
+      setState(() {
+        activeTab.isTzLocaleSpoofed = result['enabled'] as bool;
+        activeTab.spoofedTimezone = result['timezone'] as String;
+        activeTab.spoofedTzOffset = result['offset'] as int;
+        activeTab.spoofedLanguage = result['language'] as String;
+        activeTab.spoofedLanguages = List<String>.from(
+          result['languages'] as List,
+        );
+      });
+
+      // Auto-save settings
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'isTzLocaleSpoofed',
+        activeTab.isTzLocaleSpoofed,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedTimezone',
+        activeTab.spoofedTimezone,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedTzOffset',
+        activeTab.spoofedTzOffset,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedLanguage',
+        activeTab.spoofedLanguage,
+      );
+      await BrowserSettingsService.saveSetting(
+        widget.appProfile,
+        'spoofedLanguages',
+        activeTab.spoofedLanguages,
+      );
+
+      await TimezoneLocaleService.syncTimezoneLocale(
+        controller: activeTab.webViewController,
+        enabled: activeTab.isTzLocaleSpoofed,
+        timezone: activeTab.spoofedTimezone,
+        offsetMinutes: activeTab.spoofedTzOffset,
+        language: activeTab.spoofedLanguage,
+        languages: activeTab.spoofedLanguages,
+      );
+
+      activeTab.webViewController?.reload();
+    }
+  }
+
+  void _restartProfileWindow() {
+    AppProfileService.launchProfileWindow(widget.appProfile);
+    windowManager.close();
+  }
+
+  void _showProxyDialog() async {
+    final currentProxy = await ProxyManagerService.getActiveProxy(
+      widget.paneId,
+      widget.appProfile,
+    );
+
+    if (!mounted) return;
+
+    final result = await showDialog(
+      context: context,
+      builder: (context) => ProxyManagerDialog(activeProxy: currentProxy),
+    );
+
+    if (result == "CLEAR") {
+      await ProxyManagerService.assignProxy(
+        widget.paneId,
+        widget.appProfile,
+        null,
+      );
+      _restartProfileWindow();
+    } else if (result is ProxyItem) {
+      await ProxyManagerService.assignProxy(
+        widget.paneId,
+        widget.appProfile,
+        result,
+      );
+      _restartProfileWindow();
+    }
+  }
+
+  // --- BUILD WEBVIEW FOR A SPECIFIC TAB ---
+  Widget _buildWebViewForTab(BrowserTab tab) {
+    return InAppWebView(
+      key: ValueKey(tab.id),
+      webViewEnvironment: _isolatedEnvironment,
+
+      initialSettings: InAppWebViewSettings(
+        javaScriptEnabled: true,
+        cacheEnabled: true,
+        thirdPartyCookiesEnabled: !tab.isThirdPartyCookieBlocked,
+        transparentBackground: true,
+        supportMultipleWindows: true,
+        useShouldInterceptRequest: true,
+        useOnDownloadStart: true,
+        supportZoom: true,
+      ),
+      initialUserScripts: UnmodifiableListView<UserScript>([
+        MediaSpoofingService.getSpoofingScript(),
+        CanvasSpoofingService.getSpoofingScript(),
+        ApiRewriterService.getSetupScript(),
+        LocationSpoofingService.getSetupScript(),
+        AdBlockerService.getCosmeticBlockerScript(),
+        WebRTCShieldService.getSetupScript(),
+        TimezoneLocaleService.getSetupScript(),
+        DeepAntiFingerprintService.getSetupScript(),
+        NetworkSanitationService.getSanitationScript(),
+        SessionLocalPrivacyService.getSetupScript(),
+        HardwareDisplayShieldService.getSetupScript(),
+        EtagPrivacyService.getSetupScript(),
+        WebRtcCandidateFilterService.getSetupScript(),
+        TelemetryBeaconService.getSetupScript(),
+        ZoomService.getSetupScript(),
+      ]),
+
+      onWebViewCreated: (controller) {
+        tab.webViewController = controller;
+
+        controller.addJavaScriptHandler(
+          handlerName: 'apiSniffer',
+          callback: (args) {
+            if (args.isNotEmpty) {
+              final data = args[0];
+              if (mounted) {
+                setState(() {
+                  tab.apiLogs.add(
+                    ApiLog(
+                      type: data['type']?.toString() ?? 'UKN',
+                      method: data['method']?.toString() ?? 'GET',
+                      url: data['url']?.toString() ?? '',
+                      status: data['status'] is int ? data['status'] : 0,
+                    ),
+                  );
+                });
+              }
+            }
+          },
+        );
+
+        controller.addJavaScriptHandler(
+          handlerName: 'zapperFinished',
+          callback: (args) async {
+            if (args.isNotEmpty) {
+              final data = args[0];
+              final domain = ElementZapperService.getDomainFromUrl(tab.url);
+
+              final newZap = ZappedElement(
+                id: DateTime.now().millisecondsSinceEpoch.toString(),
+                domain: domain,
+                selector: data['selector'],
+                name: data['name'],
+              );
+
+              await ElementZapperService.saveZap(newZap, widget.appProfile);
+
+              if (mounted) {
+                setState(() {
+                  tab.isZappingCurrently = false;
+                  tab.activeZaps.add(newZap);
+                });
+                ElementZapperService.applySavedZaps(
+                  tab.webViewController,
+                  tab.activeZaps,
+                );
+              }
+            }
+          },
+        );
+
+        // --- LISTEN FOR CTRL+WHEEL / KEYBOARD ZOOM INSIDE WEBPAGE ---
+        controller.addJavaScriptHandler(
+          handlerName: 'onSiteZoomChanged',
+          callback: (args) async {
+            if (args.isNotEmpty && args[0] is num) {
+              final newZoom = (args[0] as num).toDouble();
+              final saved = await ZoomService.saveZoomForSite(
+                widget.appProfile,
+                tab.url,
+                newZoom,
+              );
+              if (mounted) {
+                setState(() => tab.zoom = saved);
+              }
+            }
+          },
+        );
+
+        controller.loadUrl(urlRequest: URLRequest(url: WebUri(tab.url)));
+      },
+
+      onCreateWindow: (controller, createWindowAction) async {
+        final urlToOpen = createWindowAction.request.url;
+
+        if (urlToOpen != null && urlToOpen.toString().isNotEmpty) {
+          var newUrl = urlToOpen.toString();
+          if (tab.isUrlCleanerActive) {
+            newUrl = NetworkSanitationService.cleanUrl(newUrl);
+          }
+
+          if (mounted) {
+            _addNewTab(newUrl);
+          }
+        }
+        return true;
+      },
+
+      onReceivedHttpAuthRequest: (controller, challenge) async {
+        if (!mounted) {
+          return HttpAuthResponse(action: HttpAuthResponseAction.CANCEL);
+        }
+
+        final String prefillUser = _activeProxy?.username ?? '';
+        final String prefillPass = _activeProxy?.password ?? '';
+
+        final credentials = await showDialog<Map<String, String>>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) {
+            final userCtrl = TextEditingController(text: prefillUser);
+            final passCtrl = TextEditingController(text: prefillPass);
+
+            return AlertDialog(
+              title: const Row(
+                children: [
+                  Icon(Icons.security, color: Colors.orangeAccent),
+                  SizedBox(width: 8),
+                  Text(
+                    'Proxy Authentication',
+                    style: TextStyle(color: Colors.orangeAccent),
+                  ),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'The proxy server requires a username and password.',
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: userCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Username',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: passCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Password',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, null),
+                  child: const Text(
+                    'Cancel',
+                    style: TextStyle(color: Colors.grey),
+                  ),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.orangeAccent,
+                    foregroundColor: Colors.black,
+                  ),
+                  onPressed: () {
+                    Navigator.pop(context, {
+                      'user': userCtrl.text,
+                      'pass': passCtrl.text,
+                    });
+                  },
+                  child: const Text('Login'),
+                ),
+              ],
+            );
+          },
+        );
+
+        if (credentials != null && credentials['user']!.isNotEmpty) {
+          return HttpAuthResponse(
+            username: credentials['user']!.trim(),
+            password: credentials['pass']!.trim(),
+            action: HttpAuthResponseAction.PROCEED,
+          );
+        }
+
+        return HttpAuthResponse(action: HttpAuthResponseAction.CANCEL);
+      },
+
+      onPermissionRequest: (controller, request) async {
+        return PermissionResponse(
+          resources: request.resources,
+          action: PermissionResponseAction.GRANT,
+        );
+      },
+
+      onGeolocationPermissionsShowPrompt: (controller, origin) async {
+        return GeolocationPermissionShowPromptResponse(
+          origin: origin,
+          allow: true,
+          retain: true,
+        );
+      },
+
+      onTitleChanged: (controller, title) {
+        if (title != null) {
+          setState(() => tab.title = title);
+          _persistCurrentPaneTabs();
+        }
+      },
+
+      shouldInterceptRequest: (controller, request) async {
+        final urlString = request.url.toString();
+
+        if (AdBlockerService.isAdUrl(urlString, currentTabUrl: tab.url) ||
+            AdvancedAdBlockDbService.instance.shouldBlockRequest(
+              urlString,
+              tab.url,
+            )) {
+          return WebResourceResponse(
+            contentType: 'text/plain',
+            data: Uint8List.fromList([]),
+            statusCode: 403,
+            reasonPhrase: 'Blocked by AdBlocker',
+          );
+        }
+
+        final lowerUrl = urlString.toLowerCase();
+        if (lowerUrl.contains('.mp4') ||
+            lowerUrl.contains('.webm') ||
+            lowerUrl.contains('.m3u8')) {
+          if (!tab.detectedMediaUrls.contains(urlString)) {
+            Future.microtask(() {
+              if (mounted) setState(() => tab.detectedMediaUrls.add(urlString));
+            });
+          }
+        }
+
+        return null;
+      },
+
+      shouldOverrideUrlLoading: (controller, navigationAction) async {
+        final uri = navigationAction.request.url;
+        if (uri != null && tab.isUrlCleanerActive) {
+          final clean = NetworkSanitationService.cleanWebUri(uri);
+          if (clean.toString() != uri.toString()) {
+            controller.loadUrl(urlRequest: URLRequest(url: clean));
+            return NavigationActionPolicy.CANCEL;
+          }
+        }
+        return NavigationActionPolicy.ALLOW;
+      },
+
+      onFindResultReceived:
+          (controller, activeMatchOrdinal, numberOfMatches, isDoneCounting) {
+            if (mounted) {
+              setState(() {
+                tab.currentMatch = activeMatchOrdinal;
+                tab.totalMatches = numberOfMatches;
+              });
+            }
+          },
+      onLoadStart: (controller, url) async {
+        _proxyAuthRetries[tab.id] = 0;
+        setState(() {
+          tab.detectedMediaUrls.clear();
+        });
+
+        controller.evaluateJavascript(
+          source: ApiSnifferService.injectionScript,
+        );
+
+        setState(() => tab.isZapperActive = false);
+
+        // --- SYNC SESSION & LOCAL PRIVACY ---
+        await SessionLocalPrivacyService.syncPrivacyConfig(
+          controller: controller,
+          clipboardGuard: tab.isClipboardGuardActive,
+          sensorLockdown: tab.isSensorLockdownActive,
+        );
+
+        // --- SYNC WEBRTC CANDIDATE FILTER ---
+        await WebRtcCandidateFilterService.syncCandidateFilter(
+          controller,
+          tab.isWebRtcCandidateFilterActive,
+        );
+
+        // --- SYNC TELEMETRY & BEACON SHIELD ---
+        await TelemetryBeaconService.syncTelemetryConfig(
+          controller: controller,
+          beaconBlocker: tab.isBeaconBlockerActive,
+          gpcDnt: tab.isGpcDntActive,
+        );
+
+        // --- SYNC ETAG SHIELD ---
+        await EtagPrivacyService.syncEtagShield(
+          controller,
+          tab.isEtagShieldActive,
+        );
+
+        await ApiRewriterService.syncRulesToBrowser(
+          controller,
+          widget.appProfile,
+        );
+
+        // --- SYNC HARDWARE & DISPLAY SHIELD ---
+        await HardwareDisplayShieldService.syncDisplayShieldConfig(
+          controller: controller,
+          enabled: tab.isDisplayShieldActive,
+          width: tab.spoofedScreenWidth,
+          height: tab.spoofedScreenHeight,
+          dpr: tab.spoofedDevicePixelRatio, // <--- with 'f'
+          speechShield: tab.isSpeechShieldActive,
+          webglNoise: tab.isWebglNoiseActive,
+          timingShield: tab.isTimingDegradationActive,
+          timingMs: tab.timingPrecisionMs,
+        );
+
+        await NetworkSanitationService.syncSanitation(
+          controller: controller,
+          stripReferrer: tab.isReferrerStripperActive,
+          cleanUrls: tab.isUrlCleanerActive,
+        );
+
+        await LocationSpoofingService.syncLocation(
+          controller,
+          tab.isLocationSpoofed,
+          tab.spoofedLat,
+          tab.spoofedLng,
+        );
+
+        await TimezoneLocaleService.syncTimezoneLocale(
+          controller: controller,
+          enabled: tab.isTzLocaleSpoofed,
+          timezone: tab.spoofedTimezone,
+          offsetMinutes: tab.spoofedTzOffset,
+          language: tab.spoofedLanguage,
+          languages: tab.spoofedLanguages,
+        );
+
+        await DeepAntiFingerprintService.syncDeepFingerprint(
+          controller: controller,
+          enabled: tab.isDeepFpActive,
+          vendor: tab.spoofedGpuVendor,
+          renderer: tab.spoofedGpuRenderer,
+          cores: tab.spoofedCores,
+          ram: tab.spoofedRam,
+        );
+
+        await WebRTCShieldService.syncShield(
+          controller,
+          tab.isWebRTCShieldEnabled,
+        );
+
+        if (url != null) {
+          setState(() {
+            tab.url = url.toString();
+            if (_tabs[_currentTabIndex].id == tab.id) {
+              _urlController.text = tab.url;
+            }
+          });
+        }
+      },
+
+      onLoadStop: (controller, url) async {
+        if (url != null) {
+          setState(() {
+            tab.url = url.toString();
+            _persistCurrentPaneTabs();
+            if (_tabs[_currentTabIndex].id == tab.id) {
+              _urlController.text = tab.url;
+            }
+          });
+        }
+
+        final savedSiteZoom = await ZoomService.getZoomForSite(
+          widget.appProfile,
+          tab.url,
+        );
+        if (mounted) {
+          setState(() => tab.zoom = savedSiteZoom);
+        }
+        await ZoomService.applyZoom(controller, savedSiteZoom);
+
+        await ScriptInjectorService.injectScripts(
+          controller,
+          tab.url,
+          widget.appProfile,
+        );
+
+        await controller.evaluateJavascript(
+          source: ElementZapperService.setupScript,
+        );
+        final domain = ElementZapperService.getDomainFromUrl(tab.url);
+        final allZaps = await ElementZapperService.loadZaps(widget.appProfile);
+
+        if (mounted) {
+          setState(() {
+            tab.activeZaps = allZaps.where((z) => z.domain == domain).toList();
+          });
+          await ElementZapperService.applySavedZaps(controller, tab.activeZaps);
+        }
+      },
+      onProgressChanged: (controller, progress) {
+        setState(() => tab.progress = progress / 100);
+      },
+
+      onDownloadStartRequest: (controller, downloadRequest) async {
+        await DownloadManagerService.handleDownload(downloadRequest);
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      autofocus: true,
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyT, control: true): () {
+            _addNewTab();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyW, control: true): () {
+            _closeTab(_currentTabIndex);
+          },
+          const SingleActivator(LogicalKeyboardKey.keyR, control: true): () {
+            activeTab.webViewController?.reload();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+            setState(() {
+              activeTab.isFindVisible = !activeTab.isFindVisible;
+              if (!activeTab.isFindVisible) {
+                activeTab.webViewController?.clearMatches();
+                activeTab.findController.clear();
+              }
+            });
+          },
+        },
+        child: Column(
+          children: [
+            // 1. HORIZONTAL TAB BAR
+            Container(
+              height: 40,
+              color: Colors.black,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: ListView.builder(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _tabs.length,
+                      itemBuilder: (context, index) {
+                        final tab = _tabs[index];
+                        final isActive = index == _currentTabIndex;
+
+                        return GestureDetector(
+                          onTap: () => _switchTab(index),
+                          child: Container(
+                            width: 160,
+                            margin: const EdgeInsets.only(
+                              top: 4,
+                              right: 2,
+                              left: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isActive
+                                  ? Colors.grey[900]
+                                  : Colors.grey[850],
+                              borderRadius: const BorderRadius.vertical(
+                                top: Radius.circular(8),
+                              ),
+                              border: isActive
+                                  ? Border.all(color: Colors.grey[700]!)
+                                  : null,
+                            ),
+                            child: Row(
+                              children: [
+                                const SizedBox(width: 10),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(2),
+                                  child: Image.network(
+                                    FaviconService.getFaviconUrl(tab.url),
+                                    width: 14,
+                                    height: 14,
+                                    errorBuilder:
+                                        (context, error, stackTrace) => Icon(
+                                          Icons.public,
+                                          size: 14,
+                                          color: isActive
+                                              ? Colors.blue
+                                              : Colors.grey,
+                                        ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    tab.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: isActive
+                                          ? Colors.white
+                                          : Colors.grey,
+                                    ),
+                                  ),
+                                ),
+                                if (tab.isBurnerTab) ...[
+                                  const Icon(
+                                    Icons.local_fire_department,
+                                    size: 14,
+                                    color: Colors.deepOrangeAccent,
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                IconButton(
+                                  icon: const Icon(Icons.close, size: 14),
+                                  color: Colors.grey,
+                                  onPressed: () => _closeTab(index),
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(),
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.add, color: Colors.white),
+                    onPressed: _addNewTab,
+                    tooltip: 'New Tab (Ctrl+T)',
+                    splashRadius: 20,
+                  ),
+                  Container(width: 1, height: 20, color: Colors.grey[700]),
+                  TextButton.icon(
+                    icon: const Icon(
+                      Icons.manage_accounts,
+                      color: Colors.white70,
+                      size: 18,
+                    ),
+                    label: Text(
+                      widget.appProfile,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
+                    ),
+                    onPressed: _showProfileManager,
+                  ),
+                  const SizedBox(width: 4),
+                  Container(width: 1, height: 20, color: Colors.grey[700]),
+                  IconButton(
+                    icon: Icon(
+                      widget.isSplit ? Icons.fullscreen : Icons.vertical_split,
+                      color: Colors.white70,
+                      size: 18,
+                    ),
+                    tooltip: widget.isSplit
+                        ? 'Close Split View'
+                        : 'Open Split View',
+                    onPressed: widget.onToggleSplit,
+                    splashRadius: 20,
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              ),
+            ),
+
+            // 2. MAIN TOOLBAR
+            Container(
+              color: Colors.grey[900],
+              padding: const EdgeInsets.symmetric(
+                horizontal: 4.0,
+                vertical: 8.0,
+              ),
+              child: Row(
+                children: [
+                  // Profile Dropdown
+                  PopupMenuButton<BrowserProfile>(
+                    icon: const Icon(
+                      Icons.person_pin,
+                      color: Colors.blueAccent,
+                    ),
+                    tooltip: 'Select Saved Profile',
+                    onSelected: (profile) {
+                      _addNewTab(profile.url);
+                    },
+                    itemBuilder: (context) {
+                      if (_profiles.isEmpty) {
+                        return [
+                          PopupMenuItem<BrowserProfile>(
+                            value: BrowserProfile(
+                              id: 'dummy',
+                              name: 'No Profiles',
+                              url: '',
+                              faviconUrl: '',
+                            ),
+                            enabled: false,
+                            child: const Text('No Profiles Saved'),
+                          ),
+                        ];
+                      }
+                      return _profiles.map((profile) {
+                        final iconUrl = profile.faviconUrl.isNotEmpty
+                            ? profile.faviconUrl
+                            : FaviconService.getFaviconUrl(profile.url);
+                        return PopupMenuItem<BrowserProfile>(
+                          value: profile,
+                          child: Row(
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: Image.network(
+                                  iconUrl,
+                                  width: 24,
+                                  height: 24,
+                                  errorBuilder: (context, error, stackTrace) =>
+                                      const Icon(
+                                        Icons.public,
+                                        size: 24,
+                                        color: Colors.grey,
+                                      ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  profile.name,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }).toList();
+                    },
+                  ),
+
+                  // Navigation Buttons
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back, color: Colors.white70),
+                    tooltip: 'Go Back',
+                    onPressed: () async {
+                      if (await activeTab.webViewController?.canGoBack() ??
+                          false) {
+                        activeTab.webViewController?.goBack();
+                      }
+                    },
+                  ),
+                  IconButton(
+                    icon: const Icon(
+                      Icons.arrow_forward,
+                      color: Colors.white70,
+                    ),
+                    tooltip: 'Go Forward',
+                    onPressed: () async {
+                      if (await activeTab.webViewController?.canGoForward() ??
+                          false) {
+                        activeTab.webViewController?.goForward();
+                      }
+                    },
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.refresh, color: Colors.white70),
+                    tooltip: 'Reload Page',
+                    onPressed: () {
+                      activeTab.webViewController?.reload();
+                    },
+                  ),
+
+                  // URL Bar
+                  Expanded(
+                    child: TextField(
+                      controller: _urlController,
+                      keyboardType: TextInputType.url,
+                      style: const TextStyle(color: Colors.white, fontSize: 14),
+                      decoration: InputDecoration(
+                        hintText: 'Search or type URL',
+                        hintStyle: const TextStyle(color: Colors.grey),
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 10,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: BorderSide.none,
+                        ),
+                        filled: true,
+                        fillColor: Colors.black54,
+                      ),
+                      onSubmitted: _loadUrl,
+                    ),
+                  ),
+
+                  // ==========================================================
+                  // ONLY 4 PRIMARY ICONS VISIBLE ON THE TOOLBAR AS REQUESTED:
+                  // ==========================================================
+
+                  // 1. SWITCH TO MOBILE
+                  IconButton(
+                    icon: Icon(
+                      activeTab.isMobileView
+                          ? Icons.phone_android
+                          : Icons.desktop_windows,
+                      color: activeTab.isMobileView
+                          ? Colors.blueAccent
+                          : Colors.white70,
+                    ),
+                    tooltip: activeTab.isMobileView
+                        ? 'Switch to Desktop View'
+                        : 'Switch to Mobile View',
+                    onPressed: () async {
+                      setState(() {
+                        activeTab.isMobileView = !activeTab.isMobileView;
+                      });
+
+                      // Auto-save setting
+                      await BrowserSettingsService.saveSetting(
+                        widget.appProfile,
+                        'isMobileView',
+                        activeTab.isMobileView,
+                      );
+
+                      await UserAgentService.toggleMobileView(
+                        activeTab.webViewController,
+                        activeTab.isMobileView,
+                      );
+                    },
+                  ),
+
+                  // 2. PROXY MANAGER
+                  IconButton(
+                    icon: FutureBuilder<ProxyItem?>(
+                      future: ProxyManagerService.getActiveProxy(
+                        widget.paneId,
+                        widget.appProfile,
+                      ),
+                      builder: (context, snapshot) {
+                        final hasProxy =
+                            snapshot.hasData && snapshot.data != null;
+                        return Icon(
+                          hasProxy ? Icons.security : Icons.shield_outlined,
+                          color: hasProxy
+                              ? Colors.orangeAccent
+                              : Colors.white70,
+                        );
+                      },
+                    ),
+                    tooltip: 'Proxy Manager',
+                    onPressed: _showProxyDialog,
+                  ),
+
+                  // 3. ELEMENT ZAPPER
+                  IconButton(
+                    icon: Icon(
+                      activeTab.isZapperPanelVisible
+                          ? Icons.bolt
+                          : Icons.offline_bolt_outlined,
+                      color: activeTab.isZapperPanelVisible
+                          ? Colors.redAccent
+                          : Colors.white70,
+                    ),
+                    tooltip: 'Element Zapper (Remove Annoyances)',
+                    onPressed: () {
+                      setState(() {
+                        activeTab.isZapperPanelVisible =
+                            !activeTab.isZapperPanelVisible;
+                        if (!activeTab.isZapperPanelVisible &&
+                            activeTab.isZappingCurrently) {
+                          activeTab.isZappingCurrently = false;
+                          ElementZapperService.toggleZapperMode(
+                            activeTab.webViewController,
+                            false,
+                          );
+                        }
+                      });
+                    },
+                  ),
+
+                  // 4. SAVE SESSION PROFILE
+                  IconButton(
+                    icon: const Icon(Icons.bookmark_add, color: Colors.white70),
+                    tooltip: 'Save Session Profile',
+                    onPressed: _showSaveProfileDialog,
+                  ),
+
+                  // ==========================================================
+                  // 3-DOT MENU (CHROME/EDGE STYLE) - ALL OTHER FEATURES HERE
+                  // ==========================================================
+                  PopupMenuButton<String>(
+                    icon: const Icon(Icons.more_vert, color: Colors.white70),
+                    tooltip: 'More Tools & Privacy Features',
+                    color: Colors.grey[900],
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      side: BorderSide(color: Colors.grey[800]!),
+                    ),
+                    onSelected: (value) async {
+                      switch (value) {
+                        case 'clear_data':
+                          await _clearCurrentTabSiteData();
+                          break;
+
+                        case 'session_privacy':
+                          _showSessionLocalPrivacyDialog();
+                          break;
+
+                        case 'network_cache_privacy':
+                          _showNetworkCachePrivacyDialog();
+                          break;
+
+                        case 'cleanup_webrtc':
+                          _showAutoCleanupDialog();
+                          break;
+
+                        case 'advanced_adblock':
+                          _showAdvancedAdBlockManagerDialog();
+                          break;
+
+                        case 'toggle_site_whitelist':
+                          final isNowWhitelisted =
+                              await AdvancedAdBlockDbService.instance
+                                  .toggleSiteWhitelist(activeTab.url);
+                          setState(() {});
+                          if (mounted) {
+                            // ignore: use_build_context_synchronously
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  isNowWhitelisted
+                                      ? 'Site added to AdBlocker Whitelist!'
+                                      : 'Site removed from AdBlocker Whitelist!',
+                                ),
+                                duration: const Duration(seconds: 2),
+                                backgroundColor: isNowWhitelisted
+                                    ? Colors.green[700]
+                                    : Colors.orange[800],
+                              ),
+                            );
+                          }
+                          activeTab.webViewController?.reload();
+                          break;
+
+                        case 'telemetry_beacon':
+                          _showTelemetryBeaconDialog();
+                          break;
+
+                        case 'api_sniffer':
+                          setState(() {
+                            activeTab.isSnifferVisible =
+                                !activeTab.isSnifferVisible;
+                          });
+                          break;
+
+                        case 'url_sanitation':
+                          _showNetworkSanitationDialog();
+                          break;
+
+                        case 'api_rewriter':
+                          _showRewriterDialog();
+                          break;
+
+                        case 'gps_spoof':
+                          _showLocationSpooferDialog();
+                          break;
+
+                        case 'timezone_locale':
+                          _showTimezoneLocaleDialog();
+                          break;
+
+                        case 'display_shield':
+                          _showHardwareDisplayShieldDialog();
+                          break;
+
+                        case 'webrtc_shield':
+                          setState(() {
+                            activeTab.isWebRTCShieldEnabled =
+                                !activeTab.isWebRTCShieldEnabled;
+                          });
+                          await BrowserSettingsService.saveSetting(
+                            widget.appProfile,
+                            'isWebRTCShieldEnabled',
+                            activeTab.isWebRTCShieldEnabled,
+                          );
+                          await WebRTCShieldService.syncShield(
+                            activeTab.webViewController,
+                            activeTab.isWebRTCShieldEnabled,
+                          );
+                          break;
+
+                        case 'deep_fingerprint':
+                          _showDeepFingerprintDialog();
+                          break;
+
+                        case 'custom_js':
+                          _showScriptEditorDialog();
+                          break;
+
+                        case 'pip':
+                          await MediaSuperpowersService.togglePictureInPicture(
+                            activeTab.webViewController,
+                          );
+                          break;
+
+                        case 'media_sniffer':
+                          _showMediaSnifferDialog();
+                          break;
+
+                        case 'find_on_page':
+                          setState(() {
+                            activeTab.isFindVisible = !activeTab.isFindVisible;
+                            if (!activeTab.isFindVisible) {
+                              activeTab.webViewController?.clearMatches();
+                              activeTab.findController.clear();
+                            }
+                          });
+                          break;
+                        case 'workspaces':
+                          _showWorkspaceSnapshotsDialog();
+                          break;
+                      }
+                    },
+                    itemBuilder: (context) => [
+                      // --- CHROME/EDGE STYLE PER-SITE ZOOM ROW ---
+                      PopupMenuItem<String>(
+                        enabled: false,
+                        child: StatefulBuilder(
+                          builder: (context, setMenuState) {
+                            final pct = (activeTab.zoom * 100).round();
+                            return Row(
+                              children: [
+                                const Icon(
+                                  Icons.zoom_in,
+                                  color: Colors.cyanAccent,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 12),
+                                const Expanded(
+                                  child: Text(
+                                    'Site Zoom',
+                                    style: TextStyle(color: Colors.white),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.remove_circle_outline,
+                                    color: Colors.white70,
+                                    size: 20,
+                                  ),
+                                  tooltip: 'Zoom Out',
+                                  onPressed: () async {
+                                    await _changeSiteZoom(activeTab.zoom - 0.1);
+                                    setMenuState(() {});
+                                  },
+                                ),
+                                Text(
+                                  '$pct%',
+                                  style: const TextStyle(
+                                    color: Colors.cyanAccent,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.add_circle_outline,
+                                    color: Colors.white70,
+                                    size: 20,
+                                  ),
+                                  tooltip: 'Zoom In',
+                                  onPressed: () async {
+                                    await _changeSiteZoom(activeTab.zoom + 0.1);
+                                    setMenuState(() {});
+                                  },
+                                ),
+                                TextButton(
+                                  onPressed: () async {
+                                    await _changeSiteZoom(1.0);
+                                    setMenuState(() {});
+                                  },
+                                  child: const Text(
+                                    'Reset',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: Colors.orangeAccent,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      PopupMenuItem(
+                        value: 'toggle_site_whitelist',
+                        child: Row(
+                          children: [
+                            Icon(
+                              AdvancedAdBlockDbService.instance
+                                      .isSiteWhitelisted(activeTab.url)
+                                  ? Icons.verified_user
+                                  : Icons.verified_user_outlined,
+                              color:
+                                  AdvancedAdBlockDbService.instance
+                                      .isSiteWhitelisted(activeTab.url)
+                                  ? Colors.greenAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            Text(
+                              AdvancedAdBlockDbService.instance
+                                      .isSiteWhitelisted(activeTab.url)
+                                  ? 'Site Whitelisted (AdBlock OFF)'
+                                  : 'Whitelist this in AdBlocker',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'workspaces',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.workspaces,
+                              color: Colors.amberAccent,
+                              size: 20,
+                            ),
+                            SizedBox(width: 12),
+                            Text(
+                              'Workspaces & Tab Auto-Restore',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'advanced_adblock',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.gpp_good,
+                              color: Colors.redAccent,
+                              size: 20,
+                            ),
+                            SizedBox(width: 12),
+                            Text(
+                              'Advanced Ad-Blocker Manager',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'clear_data',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.cleaning_services,
+                              color: Colors.amber,
+                              size: 20,
+                            ),
+                            SizedBox(width: 12),
+                            Text(
+                              'Clear Site Data (Current Tab)',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'cleanup_webrtc',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.cleaning_services_outlined,
+                              color: Colors.amberAccent,
+                              size: 20,
+                            ),
+                            SizedBox(width: 12),
+                            Text(
+                              'Auto-Cleanup & WebRTC Filter',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'session_privacy',
+                        child: Row(
+                          children: [
+                            Icon(
+                              activeTab.isBurnerTab
+                                  ? Icons.local_fire_department
+                                  : Icons.shield,
+                              color: activeTab.isBurnerTab
+                                  ? Colors.deepOrangeAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            Text(
+                              activeTab.isBurnerTab
+                                  ? 'Burner Tab: ACTIVE'
+                                  : 'Session & Local Privacy',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'network_cache_privacy',
+                        child: Row(
+                          children: [
+                            Icon(Icons.dns, color: Colors.cyanAccent, size: 20),
+                            SizedBox(width: 12),
+                            Text(
+                              'Network & Cache Privacy (DoH & ETag)',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      PopupMenuItem(
+                        value: 'display_shield',
+                        child: Row(
+                          children: [
+                            Icon(
+                              activeTab.isDisplayShieldActive
+                                  ? Icons.monitor
+                                  : Icons.monitor_outlined,
+                              color: activeTab.isDisplayShieldActive
+                                  ? Colors.indigoAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            const Text(
+                              'Hardware & Display Shield',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'webrtc_shield',
+                        child: Row(
+                          children: [
+                            Icon(
+                              activeTab.isWebRTCShieldEnabled
+                                  ? Icons.vpn_lock
+                                  : Icons.public_off,
+                              color: activeTab.isWebRTCShieldEnabled
+                                  ? Colors.redAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            Text(
+                              activeTab.isWebRTCShieldEnabled
+                                  ? 'WebRTC Shield: ON'
+                                  : 'WebRTC Shield: OFF',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'telemetry_beacon',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.sensors_off,
+                              color: Colors.deepPurpleAccent,
+                              size: 20,
+                            ),
+                            SizedBox(width: 12),
+                            Text(
+                              'Telemetry & Beacon Shield (GPC/DNT)',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'deep_fingerprint',
+                        child: Row(
+                          children: [
+                            Icon(
+                              activeTab.isDeepFpActive
+                                  ? Icons.fingerprint
+                                  : Icons.fingerprint_outlined,
+                              color: activeTab.isDeepFpActive
+                                  ? Colors.purpleAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            const Text(
+                              'Deep Anti-Fingerprint Shield',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'timezone_locale',
+                        child: Row(
+                          children: [
+                            Icon(
+                              activeTab.isTzLocaleSpoofed
+                                  ? Icons.schedule
+                                  : Icons.schedule_outlined,
+                              color: activeTab.isTzLocaleSpoofed
+                                  ? Colors.tealAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            const Text(
+                              'Timezone & Locale Matcher',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'gps_spoof',
+                        child: Row(
+                          children: [
+                            Icon(
+                              activeTab.isLocationSpoofed
+                                  ? Icons.location_on
+                                  : Icons.location_off,
+                              color: activeTab.isLocationSpoofed
+                                  ? Colors.greenAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            const Text(
+                              'Spoof GPS Location',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'url_sanitation',
+                        child: Row(
+                          children: [
+                            Icon(
+                              activeTab.isUrlCleanerActive
+                                  ? Icons.link_off
+                                  : Icons.link,
+                              color: activeTab.isUrlCleanerActive
+                                  ? Colors.lightGreenAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            const Text(
+                              'URL & Referrer Sanitation',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      PopupMenuItem(
+                        value: 'api_sniffer',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.network_check,
+                              color: activeTab.isSnifferVisible
+                                  ? Colors.cyanAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            const Text(
+                              'Network API Sniffer',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'api_rewriter',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.transform,
+                              color: Colors.purpleAccent,
+                              size: 20,
+                            ),
+                            SizedBox(width: 12),
+                            Text(
+                              'Mock API Responses',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'custom_js',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.code,
+                              color: Colors.greenAccent,
+                              size: 20,
+                            ),
+                            SizedBox(width: 12),
+                            Text(
+                              'Custom JavaScript Injector',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      const PopupMenuItem(
+                        value: 'pip',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.picture_in_picture_alt,
+                              color: Colors.blueAccent,
+                              size: 20,
+                            ),
+                            SizedBox(width: 12),
+                            Text(
+                              'Picture-in-Picture (PiP)',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'media_sniffer',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.video_camera_back,
+                              color:
+                                  (activeTab.detectedMediaUrls.isNotEmpty ||
+                                      YoutubeDownloaderService.isYoutubeUrl(
+                                        activeTab.url,
+                                      ))
+                                  ? Colors.greenAccent
+                                  : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            const Text(
+                              'Download Media / Videos',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+
+            // 3. TAB-SPECIFIC FIND BAR
+            if (activeTab.isFindVisible)
+              FindBar(
+                controller: activeTab.findController,
+                currentMatch: activeTab.currentMatch,
+                totalMatches: activeTab.totalMatches,
+                onChanged: (value) {
+                  if (value.isEmpty) {
+                    activeTab.webViewController?.clearMatches();
+                    setState(() {
+                      activeTab.currentMatch = 0;
+                      activeTab.totalMatches = 0;
+                    });
+                  } else {
+                    activeTab.webViewController?.findAllAsync(find: value);
+                  }
+                },
+                onNext: () =>
+                    activeTab.webViewController?.findNext(forward: true),
+                onPrev: () =>
+                    activeTab.webViewController?.findNext(forward: false),
+                onClose: () {
+                  setState(() => activeTab.isFindVisible = false);
+                  activeTab.findController.clear();
+                  activeTab.webViewController?.clearMatches();
+                },
+              ),
+
+            // 4. TAB-SPECIFIC PROGRESS BAR
+            if (activeTab.progress < 1.0 && !_isLoadingEnvironment)
+              LinearProgressIndicator(
+                value: activeTab.progress,
+                color: Colors.blue,
+                minHeight: 2,
+              ),
+
+            // 5, 6 & 7. WEBVIEWS + SIDEBAR PANELS
+            Expanded(
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _isLoadingEnvironment
+                        ? const Center(child: CircularProgressIndicator())
+                        : IndexedStack(
+                            index: _currentTabIndex,
+                            children: _tabs
+                                .map((tab) => _buildWebViewForTab(tab))
+                                .toList(),
+                          ),
+                  ),
+
+                  if (activeTab.isSnifferVisible)
+                    ApiSnifferPanel(
+                      logs: activeTab.apiLogs,
+                      onClear: () {
+                        setState(() => activeTab.apiLogs.clear());
+                      },
+                      onClose: () {
+                        setState(() => activeTab.isSnifferVisible = false);
+                      },
+                    ),
+
+                  if (activeTab.isZapperPanelVisible)
+                    ZapperPanel(
+                      zaps: activeTab.activeZaps,
+                      isZappingCurrently: activeTab.isZappingCurrently,
+                      onStartZapping: () {
+                        setState(() {
+                          activeTab.isZappingCurrently =
+                              !activeTab.isZappingCurrently;
+                        });
+                        ElementZapperService.toggleZapperMode(
+                          activeTab.webViewController,
+                          activeTab.isZappingCurrently,
+                        );
+                      },
+                      onUnblock: (zapId) async {
+                        await ElementZapperService.removeZap(
+                          zapId,
+                          widget.appProfile,
+                        );
+                        setState(() {
+                          activeTab.activeZaps.removeWhere(
+                            (z) => z.id == zapId,
+                          );
+                        });
+                        ElementZapperService.applySavedZaps(
+                          activeTab.webViewController,
+                          activeTab.activeZaps,
+                        );
+                      },
+                      onClose: () {
+                        setState(() {
+                          activeTab.isZapperPanelVisible = false;
+                          activeTab.isZappingCurrently = false;
+                        });
+                        ElementZapperService.toggleZapperMode(
+                          activeTab.webViewController,
+                          false,
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // --- MEDIA SNIFFER UI ---
+  void _showMediaSnifferDialog() {
+    final isYoutube = YoutubeDownloaderService.isYoutubeUrl(activeTab.url);
+
+    showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text(
+            'Caught Media Files',
+            style: TextStyle(color: Colors.greenAccent),
+          ),
+          content: SizedBox(
+            width: 500,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isYoutube) ...[
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.red[900]?.withOpacity(0.3),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.play_circle_fill,
+                          color: Colors.redAccent,
+                          size: 30,
+                        ),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: Text(
+                            "YouTube Video Detected!",
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        ElevatedButton.icon(
+                          icon: const Icon(Icons.download),
+                          label: const Text('Download MP4'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.redAccent,
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: () {
+                            Navigator.pop(context);
+                            YoutubeDownloaderService.downloadVideo(
+                              activeTab.url,
+                            );
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Divider(height: 30, color: Colors.grey),
+                ],
+                if (activeTab.detectedMediaUrls.isEmpty)
+                  const Text(
+                    "No raw video files detected in network traffic.",
+                    style: TextStyle(color: Colors.grey),
+                  )
+                else
+                  ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: activeTab.detectedMediaUrls.length,
+                    itemBuilder: (context, index) {
+                      final url = activeTab.detectedMediaUrls.elementAt(index);
+                      return ListTile(
+                        title: Text(
+                          url,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        trailing: ElevatedButton.icon(
+                          icon: const Icon(Icons.download, size: 16),
+                          label: const Text('Download'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.green[800],
+                          ),
+                          onPressed: () {
+                            Navigator.pop(context);
+                            DownloadManagerService.downloadDirectUrl(url);
+                          },
+                        ),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Close'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
