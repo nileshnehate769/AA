@@ -1,0 +1,350 @@
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class ZoomService {
+  /// Extracts the clean domain name from a URL
+  static String extractDomain(String url) {
+    try {
+      var host = Uri.parse(url).host.toLowerCase().trim();
+      if (host.startsWith('www.')) {
+        host = host.substring(4);
+      }
+      return host;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Loads the saved zoom level for a specific website domain (defaults to 1.0 = 100%)
+  static Future<double> getZoomForSite(String appProfile, String url) async {
+    final domain = extractDomain(url);
+    if (domain.isEmpty) return 1.0;
+
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getDouble('site_zoom_${appProfile}_$domain') ?? 1.0;
+  }
+
+  /// Saves the zoom level for a specific website domain persistently
+  static Future<double> saveZoomForSite(
+    String appProfile,
+    String url,
+    double zoomLevel,
+  ) async {
+    final clamped = double.parse(zoomLevel.clamp(0.25, 4.0).toStringAsFixed(2));
+    final domain = extractDomain(url);
+    if (domain.isEmpty) return clamped;
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('site_zoom_${appProfile}_$domain', clamped);
+    return clamped;
+  }
+
+  /// Applies zoom with viewport compensation AND mouse coordinate scaling
+  static Future<void> applyZoom(
+    InAppWebViewController? controller,
+    double zoomLevel,
+  ) async {
+    if (controller == null) return;
+    final clamped = double.parse(zoomLevel.clamp(0.25, 4.0).toStringAsFixed(2));
+    final invPct = (100 / clamped).toStringAsFixed(4);
+
+    await controller.evaluateJavascript(
+      source:
+          """
+        (function() {
+          window._currentSiteZoom = $clamped;
+          const factor = $clamped;
+
+          // ==========================================
+          // 1. MOUSE & POINTER COORDINATE CORRECTION
+          // (Fixes clicks landing off-target on TradingView/charts)
+          // ==========================================
+          if (!window._mouseZoomFixInstalled) {
+            window._mouseZoomFixInstalled = true;
+            const proto = MouseEvent.prototype;
+
+            function patchCoord(prop) {
+              const desc = Object.getOwnPropertyDescriptor(proto, prop);
+              if (!desc || !desc.get) return;
+              const origGet = desc.get;
+              Object.defineProperty(proto, prop, {
+                get: function() {
+                  const val = origGet.call(this);
+                  const f = window._currentSiteZoom;
+                  if (f && f !== 1.0 && typeof val === 'number') {
+                    return val / f;
+                  }
+                  return val;
+                },
+                configurable: true
+              });
+            }
+
+            ['clientX', 'clientY', 'pageX', 'pageY', 'offsetX', 'offsetY', 'movementX', 'movementY'].forEach(patchCoord);
+
+            if ('x' in proto) {
+              Object.defineProperty(proto, 'x', {
+                get: function() { return this.clientX; },
+                configurable: true
+              });
+            }
+            if ('y' in proto) {
+              Object.defineProperty(proto, 'y', {
+                get: function() { return this.clientY; },
+                configurable: true
+              });
+            }
+
+            // Fix Touch events if available
+            if (window.Touch) {
+              ['clientX', 'clientY', 'pageX', 'pageY'].forEach(function(prop) {
+                const desc = Object.getOwnPropertyDescriptor(Touch.prototype, prop);
+                if (desc && desc.get) {
+                  const origGet = desc.get;
+                  Object.defineProperty(Touch.prototype, prop, {
+                    get: function() {
+                      const val = origGet.call(this);
+                      const f = window._currentSiteZoom;
+                      return (f && f !== 1.0 && typeof val === 'number') ? (val / f) : val;
+                    },
+                    configurable: true
+                  });
+                }
+              });
+            }
+          }
+
+          // ==========================================
+          // 2. VIEWPORT-COMPENSATED ZOOM STYLES
+          // ==========================================
+          let styleEl = document.getElementById('browser-site-zoom-style');
+
+          if (factor === 1.0) {
+            if (styleEl) styleEl.remove();
+            if (document.documentElement) {
+              document.documentElement.style.zoom = '';
+              document.documentElement.style.width = '';
+              document.documentElement.style.height = '';
+            }
+            if (document.body) {
+              document.body.style.zoom = '';
+              document.body.style.width = '';
+              document.body.style.height = '';
+            }
+            window.dispatchEvent(new Event('resize'));
+            return;
+          }
+
+          if (!styleEl) {
+            styleEl = document.createElement('style');
+            styleEl.id = 'browser-site-zoom-style';
+            document.head.appendChild(styleEl);
+          }
+
+          if (document.documentElement) document.documentElement.style.zoom = '';
+          if (document.body) document.body.style.zoom = '';
+
+          const isChartApp = window.location.hostname.includes('tradingview') ||
+                             document.querySelector('.chart-container') !== null ||
+                             document.querySelector('.tv-main') !== null ||
+                             (document.body && window.getComputedStyle(document.body).overflow === 'hidden');
+
+          if (isChartApp) {
+            styleEl.textContent = 'html { ' +
+              'zoom: ' + factor + ' !important; ' +
+              'width: ${invPct}vw !important; ' +
+              'height: ${invPct}vh !important; ' +
+              'min-width: ${invPct}vw !important; ' +
+              'min-height: ${invPct}vh !important; ' +
+              'margin: 0 !important; ' +
+              'padding: 0 !important; ' +
+              'overflow: hidden !important; ' +
+            '} ' +
+            'body { ' +
+              'width: 100% !important; ' +
+              'height: 100% !important; ' +
+              'margin: 0 !important; ' +
+              'padding: 0 !important; ' +
+              'overflow: hidden !important; ' +
+            '} ' +
+            '.tv-main, #overlap-manager-root, .chart-container, .chart-gui-wrapper, .layout__area--center { ' +
+              'width: 100% !important; ' +
+              'height: 100% !important; ' +
+            '}';
+          } else {
+            styleEl.textContent = 'html { ' +
+              'zoom: ' + factor + ' !important; ' +
+              'width: ${invPct}vw !important; ' +
+              'min-width: ${invPct}vw !important; ' +
+            '} ' +
+            'body { ' +
+              'min-width: 100% !important; ' +
+            '}';
+          }
+
+          window.dispatchEvent(new Event('resize'));
+          setTimeout(() => window.dispatchEvent(new Event('resize')), 50);
+          setTimeout(() => window.dispatchEvent(new Event('resize')), 150);
+        })();
+      """,
+    );
+  }
+
+  /// Setup script running at AT_DOCUMENT_START
+  static UserScript getSetupScript() {
+    const String jsCode = r"""
+      (function() {
+        if (window._siteZoomInit) return;
+        window._siteZoomInit = true;
+        window._currentSiteZoom = window._currentSiteZoom || 1.0;
+
+        // Install Mouse & Pointer Coordinate Correction early at AT_DOCUMENT_START
+        if (!window._mouseZoomFixInstalled) {
+          window._mouseZoomFixInstalled = true;
+          const proto = MouseEvent.prototype;
+
+          function patchCoord(prop) {
+            const desc = Object.getOwnPropertyDescriptor(proto, prop);
+            if (!desc || !desc.get) return;
+            const origGet = desc.get;
+            Object.defineProperty(proto, prop, {
+              get: function() {
+                const val = origGet.call(this);
+                const f = window._currentSiteZoom;
+                if (f && f !== 1.0 && typeof val === 'number') {
+                  return val / f;
+                }
+                return val;
+              },
+              configurable: true
+            });
+          }
+
+          ['clientX', 'clientY', 'pageX', 'pageY', 'offsetX', 'offsetY', 'movementX', 'movementY'].forEach(patchCoord);
+
+          if ('x' in proto) {
+            Object.defineProperty(proto, 'x', {
+              get: function() { return this.clientX; },
+              configurable: true
+            });
+          }
+          if ('y' in proto) {
+            Object.defineProperty(proto, 'y', {
+              get: function() { return this.clientY; },
+              configurable: true
+            });
+          }
+        }
+
+        function updatePageZoom(newZoom) {
+          const clamped = Math.min(4.0, Math.max(0.25, Math.round(newZoom * 100) / 100));
+          window._currentSiteZoom = clamped;
+          const factor = clamped;
+
+          let styleEl = document.getElementById('browser-site-zoom-style');
+
+          if (factor === 1.0) {
+            if (styleEl) styleEl.remove();
+            if (document.documentElement) {
+              document.documentElement.style.zoom = '';
+              document.documentElement.style.width = '';
+              document.documentElement.style.height = '';
+            }
+            if (document.body) {
+              document.body.style.zoom = '';
+              document.body.style.width = '';
+              document.body.style.height = '';
+            }
+            window.dispatchEvent(new Event('resize'));
+          } else {
+            if (!styleEl) {
+              styleEl = document.createElement('style');
+              styleEl.id = 'browser-site-zoom-style';
+              document.head.appendChild(styleEl);
+            }
+
+            if (document.documentElement) document.documentElement.style.zoom = '';
+            if (document.body) document.body.style.zoom = '';
+
+            const invPct = (100 / factor).toFixed(4);
+            const isChartApp = window.location.hostname.includes('tradingview') ||
+                               document.querySelector('.chart-container') !== null ||
+                               document.querySelector('.tv-main') !== null ||
+                               (document.body && window.getComputedStyle(document.body).overflow === 'hidden');
+
+            if (isChartApp) {
+              styleEl.textContent = 'html { ' +
+                'zoom: ' + factor + ' !important; ' +
+                'width: ' + invPct + 'vw !important; ' +
+                'height: ' + invPct + 'vh !important; ' +
+                'min-width: ' + invPct + 'vw !important; ' +
+                'min-height: ' + invPct + 'vh !important; ' +
+                'margin: 0 !important; ' +
+                'padding: 0 !important; ' +
+                'overflow: hidden !important; ' +
+              '} ' +
+              'body { ' +
+                'width: 100% !important; ' +
+                'height: 100% !important; ' +
+                'margin: 0 !important; ' +
+                'padding: 0 !important; ' +
+                'overflow: hidden !important; ' +
+              '} ' +
+              '.tv-main, #overlap-manager-root, .chart-container, .chart-gui-wrapper, .layout__area--center { ' +
+                'width: 100% !important; ' +
+                'height: 100% !important; ' +
+              '}';
+            } else {
+              styleEl.textContent = 'html { ' +
+                'zoom: ' + factor + ' !important; ' +
+                'width: ' + invPct + 'vw !important; ' +
+                'min-width: ' + invPct + 'vw !important; ' +
+              '} ' +
+              'body { ' +
+                'min-width: 100% !important; ' +
+              '}';
+            }
+
+            window.dispatchEvent(new Event('resize'));
+            setTimeout(() => window.dispatchEvent(new Event('resize')), 50);
+            setTimeout(() => window.dispatchEvent(new Event('resize')), 150);
+          }
+
+          if (window.flutter_inappwebview) {
+            window.flutter_inappwebview.callHandler('onSiteZoomChanged', clamped);
+          }
+        }
+
+        // Ctrl + Mouse Wheel
+        window.addEventListener('wheel', function(e) {
+          if (e.ctrlKey) {
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.1 : -0.1;
+            updatePageZoom((window._currentSiteZoom || 1.0) + delta);
+          }
+        }, { passive: false, capture: true });
+
+        // Ctrl + (+ / - / 0)
+        window.addEventListener('keydown', function(e) {
+          if (e.ctrlKey) {
+            if (e.key === '+' || e.key === '=') {
+              e.preventDefault();
+              updatePageZoom((window._currentSiteZoom || 1.0) + 0.1);
+            } else if (e.key === '-' || e.key === '_') {
+              e.preventDefault();
+              updatePageZoom((window._currentSiteZoom || 1.0) - 0.1);
+            } else if (e.key === '0') {
+              e.preventDefault();
+              updatePageZoom(1.0);
+            }
+          }
+        }, true);
+      })();
+    """;
+
+    return UserScript(
+      source: jsCode,
+      injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+    );
+  }
+}
